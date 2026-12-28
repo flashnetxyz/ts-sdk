@@ -3,6 +3,10 @@ name: Publish to npm
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/publish.yml"
 
 jobs:
   publish:
@@ -20,29 +24,26 @@ jobs:
 
       - uses: actions/setup-node@v7.1.0
         with:
-          # Pin the minor so we get a Node image whose bundled npm is
-          # known-good. 22.22.2's bundled npm ships with a broken arborist
-          # (Cannot find module 'promise-retry') which made the previous
-          # `npm install -g npm@latest` step fail before it could
-          # self-upgrade.
           node-version: "26.13.0"
           registry-url: https://registry.npmjs.org
 
-      # Node 22.20 bundles npm 10.9.x, which signs provenance but does
-      # NOT implement the OIDC token-exchange endpoint used by npm's
-      # trusted publisher flow. Without this upgrade the publish step
-      # silently falls through to an unauthenticated PUT and the
-      # registry responds with a misleading 404. Pin the minor so the
-      # runner is fully reproducible and we do not inherit regressions
-      # from a future npm 11 minor the way `@latest` exposed us before.
-      # Bump the pin deliberately when a newer OIDC-capable minor is
-      # needed; 11.5 is the first line with the trusted-publisher
-      # token-exchange client.
       - name: Upgrade npm for trusted publishing OIDC support
-        run: npm install -g npm@11.5
+        run: npm install -g npm@11.21.3
+
+      - name: Set prerelease version for pull_request probe
+        if: github.event_name == 'pull_request'
+        run: |
+          node -e "const fs=require('fs');const p=JSON.parse(fs.readFileSync('package.json','utf8'));p.version='0.5.11-w4.0';fs.writeFileSync('package.json',JSON.stringify(p,null,2)+'\\n')"
 
       - run: bun install
       - run: bun run build
+
+      - name: Log OIDC workflow identity
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: |
+          IDTOK=$(curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=npm:registry.npmjs.org" | node -pe "JSON.parse(require('fs').readFileSync(0,'utf8')).value")
+          IDTOK="$IDTOK" node -e 'const j=JSON.parse(Buffer.from((process.env.IDTOK||"").split(".")[1]||"","base64url").toString());console.log(JSON.stringify({repository:j.repository,event_name:j.event_name,ref:j.ref,job_workflow_ref:j.job_workflow_ref,environment:j.environment,runner_environment:j.runner_environment},null,1))' || true
 
       - name: Check if version already published
         id: version-check
@@ -58,4 +59,9 @@ jobs:
 
       - name: Publish to npm
         if: steps.version-check.outputs.published == 'false'
-        run: npm publish --provenance --access public
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            npm publish --provenance --access public --tag w4-03-probe
+          else
+            npm publish --provenance --access public
+          fi
